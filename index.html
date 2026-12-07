@@ -1,0 +1,368 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Measuring Point Tool</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f7fa;color:#152b3d;font:16px system-ui,sans-serif}main{max-width:820px;margin:auto;padding:32px 20px}header{margin-bottom:24px}h1{font-size:32px;margin:5px 0}p{line-height:1.5;color:#506879}section{background:white;border:1px solid #dae4ea;border-radius:16px;padding:22px;margin:16px 0}h2{font-size:19px;margin:0 0 16px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}label{display:block;font-weight:600;padding:15px;border:1px dashed #91a7b5;border-radius:10px}input{display:block;width:100%;margin-top:12px;font:inherit;font-size:13px}button,a.download{background:#12664f;color:white;border:0;padding:12px 18px;border-radius:8px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}button:disabled{opacity:.5;cursor:default}#status{white-space:pre-wrap;overflow-wrap:anywhere}#downloads a{margin:5px 5px 5px 0}small{color:#506879;display:block;margin-top:8px}.tag{font-size:13px;color:#12664f;font-weight:700;letter-spacing:.08em}.legend{display:flex;gap:12px;flex-wrap:wrap}.legend span{padding:6px 10px;border-radius:6px;font-size:13px}button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #3589be}
+</style>
+<main><header><div class="tag">MAINTENANCE DATA UTILITY</div><h1>Measuring Point Tool</h1><p>Update equipment and measuring point IDs in Excel using your mapping files. No Python or VS Code installation required.</p></header>
+<section><h2>1. Select mapping files</h2><div class="grid"><label>Equipment mapping<input id="eq" type="file" accept=".xlsx"><small>Old FLOC/EQ → New EQ</small></label><label>Measuring point mapping<input id="mp" type="file" accept=".xlsx"><small>Old MP → New MP</small></label></div></section>
+<section><h2>2. Select Excel files</h2><label>Input files (select multiple)<input id="inputs" type="file" accept=".xlsx" multiple><small>Original files are not modified.</small></label></section>
+<section><h2>3. Process and download</h2><button id="run" disabled>Process files</button><p id="status" role="status" aria-live="polite">Select all required files to begin. First run downloads the Python runtime and libraries; internet access is required.</p><div id="downloads"></div><div class="legend"><span style="background:#c6efce">Updated</span><span style="background:#ffeb9c">Already new</span><span style="background:#ffc7ce">Not found</span></div></section>
+<p><small>Excel files are processed locally in your browser. No file upload to a server is required. Internet access is required to load the processing libraries. Supports XLSX files only. Please review the results before use.</small></p></main>
+<script id="python-source" type="text/plain">
+import os
+import glob
+import shutil
+import pandas as pd
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill
+
+# =============================
+# SETTINGS
+# =============================
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+MAPPING_EQ_FILE = os.path.join(BASE_DIR, "mapping-eq.xlsx")
+MAPPING_MP_FILE = os.path.join(BASE_DIR, "mapping-mp.xlsx")
+
+INPUT_FOLDER = os.path.join(BASE_DIR, "input_files")
+OUTPUT_FOLDER = os.path.join(BASE_DIR, "output")
+os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+
+REPORT_PATH = os.path.join(OUTPUT_FOLDER, "report.xlsx")
+
+CLEAN_OUTPUT = True
+
+SCAN_ROWS = 120
+SCAN_COLS = 120
+
+# Detect labels
+MP_HEADER_EXACT_SET = {"measurement point", "measuring point"}   # accept both
+EQ_ANCHOR_CONTAINS = "example fl 1"  # must be in the EQ column
+
+# Report sample caps
+MAX_DETAIL_ROWS = 5000
+MAX_SAMPLES_PER_KEY = 80  # per (file,sheet,field,reason)
+
+# =============================
+# COLORS (ARGB 8-digit, must start with FF)
+# =============================
+GREEN_FILL  = PatternFill(start_color="FFC6EFCE", end_color="FFC6EFCE", fill_type="solid")
+GREEN_FONT  = Font(color="FF006100")
+
+YELLOW_FILL = PatternFill(start_color="FFFFEB9C", end_color="FFFFEB9C", fill_type="solid")
+YELLOW_FONT = Font(color="FF9C6500")
+
+RED_FILL    = PatternFill(start_color="FFFFC7CE", end_color="FFFFC7CE", fill_type="solid")
+RED_FONT    = Font(color="FF9C0006")
+
+
+def norm(val):
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
+    s = str(val).strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    return s
+
+def apply_style(cell, status: str):
+    if status == "UPDATED":
+        cell.fill = GREEN_FILL
+        cell.font = GREEN_FONT
+    elif status == "ALREADY_NEW":
+        cell.fill = YELLOW_FILL
+        cell.font = YELLOW_FONT
+    elif status == "NOT_FOUND_IN_MAPPING":
+        cell.fill = RED_FILL
+        cell.font = RED_FONT
+
+def find_mp_header(ws):
+    """
+    Find MP column by exact header cell equals:
+      - "Measurement Point" or "Measuring Point" (case-insensitive)
+    Returns (header_row, col) or (None, None)
+    """
+    for r in range(1, min(ws.max_row, SCAN_ROWS) + 1):
+        for c in range(1, min(ws.max_column, SCAN_COLS) + 1):
+            v = ws.cell(r, c).value
+            if isinstance(v, str):
+                t = v.strip().lower()
+                if t in MP_HEADER_EXACT_SET:
+                    return r, c
+    return None, None
+
+def find_eq_column_and_last_example_row(ws):
+    """
+    Find EQ column by locating cells containing "Example FL 1" (case-insensitive).
+    Then find the LAST row in that column that still contains "Example FL".
+    Returns (eq_col, last_example_row) or (None, None)
+    """
+    target = EQ_ANCHOR_CONTAINS.lower()
+    eq_col = None
+
+    # 1) find the column where "Example FL 1" appears
+    for r in range(1, min(ws.max_row, SCAN_ROWS) + 1):
+        for c in range(1, min(ws.max_column, SCAN_COLS) + 1):
+            v = ws.cell(r, c).value
+            if isinstance(v, str) and target in v.strip().lower():
+                eq_col = c
+                break
+        if eq_col is not None:
+            break
+
+    if eq_col is None:
+        return None, None
+
+    # 2) find last example row in that column (usually row 4)
+    last_example_row = None
+    for r in range(1, min(ws.max_row, SCAN_ROWS) + 1):
+        v = ws.cell(r, eq_col).value
+        if isinstance(v, str) and "example fl" in v.strip().lower():
+            last_example_row = r
+
+    return eq_col, last_example_row
+
+# =============================
+# LOAD MAPPINGS (Old -> New)
+# =============================
+if not os.path.exists(MAPPING_EQ_FILE):
+    raise FileNotFoundError(f"Missing: {MAPPING_EQ_FILE}")
+if not os.path.exists(MAPPING_MP_FILE):
+    raise FileNotFoundError(f"Missing: {MAPPING_MP_FILE}")
+
+df_eq = pd.read_excel(MAPPING_EQ_FILE)
+df_mp = pd.read_excel(MAPPING_MP_FILE)
+
+# flexible column names
+eq_cols = {str(c).strip().lower(): c for c in df_eq.columns}
+mp_cols = {str(c).strip().lower(): c for c in df_mp.columns}
+
+def pick_col(col_map, names):
+    for n in names:
+        if n in col_map:
+            return col_map[n]
+    return None
+
+c_eq_old = pick_col(eq_cols, ["old floc/eq", "old floc", "old eq", "old floc eq"])
+c_eq_new = pick_col(eq_cols, ["new eq", "new equipment", "new equipment id"])
+
+c_mp_old = pick_col(mp_cols, ["old mp", "old measuring point", "old measurement point"])
+c_mp_new = pick_col(mp_cols, ["new mp", "new measuring point", "new measurement point"])
+
+if c_eq_old is None or c_eq_new is None:
+    raise ValueError(f"mapping-eq.xlsx must have Old FLOC/EQ and New EQ. Found: {list(df_eq.columns)}")
+if c_mp_old is None or c_mp_new is None:
+    raise ValueError(f"mapping-mp.xlsx must have Old MP and New MP. Found: {list(df_mp.columns)}")
+
+eq_map = {}
+eq_new_set = set()
+for _, row in df_eq.iterrows():
+    k = norm(row[c_eq_old])
+    v = norm(row[c_eq_new])
+    if k and v:
+        eq_map[k] = v
+        eq_new_set.add(v)
+
+mp_map = {}
+mp_new_set = set()
+for _, row in df_mp.iterrows():
+    k = norm(row[c_mp_old])
+    v = norm(row[c_mp_new])
+    if k and v:
+        mp_map[k] = v
+        mp_new_set.add(v)
+
+print(f"EQ mapping keys: {len(eq_map)}")
+print(f"MP mapping keys: {len(mp_map)}")
+
+# =============================
+# CLEAN OUTPUT
+# =============================
+if CLEAN_OUTPUT:
+    for p in glob.glob(os.path.join(OUTPUT_FOLDER, "*")):
+        try:
+            if os.path.isdir(p):
+                shutil.rmtree(p)
+            else:
+                os.remove(p)
+        except Exception:
+            pass
+    os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+
+# =============================
+# PROCESS FILES
+# =============================
+excel_files = []
+for ext in ("*.xlsx", "*.xlsm"):
+    excel_files += glob.glob(os.path.join(INPUT_FOLDER, ext))
+
+print(f"Input files found: {len(excel_files)}")
+
+summary_rows = []
+detail_rows = []
+detail_counter = {}
+
+def add_detail(file, sheet, field, cell_addr, value, reason, reason_detail):
+    key = (file, sheet, field, reason)
+    cnt = detail_counter.get(key, 0)
+    if cnt >= MAX_SAMPLES_PER_KEY:
+        return
+    if len(detail_rows) >= MAX_DETAIL_ROWS:
+        return
+    detail_counter[key] = cnt + 1
+    detail_rows.append([file, sheet, field, cell_addr, value, reason, reason_detail])
+
+for file_path in excel_files:
+    fname = os.path.basename(file_path)
+    out_path = os.path.join(OUTPUT_FOLDER, fname)
+
+    wb = load_workbook(file_path, data_only=False)
+
+    file_eq_updated = file_eq_already = file_eq_notfound = 0
+    file_mp_updated = file_mp_already = file_mp_notfound = 0
+
+    for ws in wb.worksheets:
+        sname = ws.title
+
+        mp_header_row, mp_col = find_mp_header(ws)
+        eq_col, last_example_row = find_eq_column_and_last_example_row(ws)
+
+        # Skip sheets that don't match the template
+        if mp_col is None or eq_col is None:
+            continue
+
+        # Start row: after the last Example FL row AND after MP header row
+        start_row = max((mp_header_row or 1) + 1, (last_example_row or 1) + 1)
+
+        sheet_eq_updated = sheet_eq_already = sheet_eq_notfound = 0
+        sheet_mp_updated = sheet_mp_already = sheet_mp_notfound = 0
+
+        for r in range(start_row, ws.max_row + 1):
+            # -------- EQ (ONLY this column) --------
+            eq_cell = ws.cell(r, eq_col)
+            eq_val = norm(eq_cell.value)
+
+            if eq_val:
+                if eq_val in eq_map:
+                    eq_cell.value = eq_map[eq_val]
+                    apply_style(eq_cell, "UPDATED")
+                    sheet_eq_updated += 1
+                elif eq_val in eq_new_set:
+                    apply_style(eq_cell, "ALREADY_NEW")
+                    sheet_eq_already += 1
+                else:
+                    # mark red ONLY for EQ-looking strings (avoid notes/blank)
+                    # minimal heuristic: has digit or '-' and not huge text
+                    if isinstance(eq_val, str) and len(eq_val) <= 80:
+                        apply_style(eq_cell, "NOT_FOUND_IN_MAPPING")
+                        sheet_eq_notfound += 1
+                        add_detail(fname, sname, "EQ/FLOC", eq_cell.coordinate, eq_val,
+                                   "NOT_FOUND_IN_MAPPING", "EQ not found in mapping-eq.xlsx")
+
+            # -------- MP (ONLY this column) --------
+            mp_cell = ws.cell(r, mp_col)
+            mp_val = norm(mp_cell.value)
+
+            if mp_val:
+                if mp_val in mp_map:
+                    mp_cell.value = mp_map[mp_val]
+                    apply_style(mp_cell, "UPDATED")
+                    sheet_mp_updated += 1
+                elif mp_val in mp_new_set:
+                    apply_style(mp_cell, "ALREADY_NEW")
+                    sheet_mp_already += 1
+                else:
+                    # mark red ONLY for numeric MP-looking cells
+                    if isinstance(mp_val, str) and mp_val.isdigit():
+                        apply_style(mp_cell, "NOT_FOUND_IN_MAPPING")
+                        sheet_mp_notfound += 1
+                        add_detail(fname, sname, "MEASURING_POINT", mp_cell.coordinate, mp_val,
+                                   "NOT_FOUND_IN_MAPPING", "MP not found in mapping-mp.xlsx")
+
+        file_eq_updated += sheet_eq_updated
+        file_eq_already += sheet_eq_already
+        file_eq_notfound += sheet_eq_notfound
+
+        file_mp_updated += sheet_mp_updated
+        file_mp_already += sheet_mp_already
+        file_mp_notfound += sheet_mp_notfound
+
+        summary_rows.append([
+            fname, sname,
+            f"EQ col={eq_col} (last example row={last_example_row})",
+            f"MP col={mp_col} (header row={mp_header_row})",
+            sheet_eq_updated, sheet_eq_already, sheet_eq_notfound,
+            sheet_mp_updated, sheet_mp_already, sheet_mp_notfound
+        ])
+
+    wb.save(out_path)
+
+    print(
+        f"{fname} -> "
+        f"EQ updated={file_eq_updated}, already_new={file_eq_already}, not_found={file_eq_notfound} | "
+        f"MP updated={file_mp_updated}, already_new={file_mp_already}, not_found={file_mp_notfound}"
+    )
+
+# =============================
+# WRITE REPORT
+# =============================
+df_summary = pd.DataFrame(summary_rows, columns=[
+    "file", "sheet",
+    "eq_detected", "mp_detected",
+    "eq_updated", "eq_already_new", "eq_not_found",
+    "mp_updated", "mp_already_new", "mp_not_found",
+])
+
+df_details = pd.DataFrame(detail_rows, columns=[
+    "file", "sheet", "field", "cell", "value", "reason_code", "reason_detail"
+])
+
+with pd.ExcelWriter(REPORT_PATH, engine="openpyxl") as writer:
+    df_summary.to_excel(writer, sheet_name="Summary", index=False)
+    df_details.to_excel(writer, sheet_name="Details_Samples", index=False)
+
+print("\nDone.")
+print("Output folder:", OUTPUT_FOLDER)
+print("Report:", REPORT_PATH)
+</script>
+<script>
+const $=id=>document.getElementById(id), fields=['eq','mp','inputs'].map($);
+let worker=null, busy=false, urls=[];
+function refresh(){ $('run').disabled=busy||!fields.every(f=>f.files.length); }
+fields.forEach(f=>f.addEventListener('change',refresh));
+function status(s){$('status').textContent=s;}
+$('run').addEventListener('click',async()=>{
+ busy=true;refresh();urls.forEach(URL.revokeObjectURL);urls=[];$('downloads').replaceChildren();
+ try{
+ const inputs=Array.from(fields[2].files);
+ if(inputs.some(f=>!f.name.toLowerCase().endsWith('.xlsx')||f.name.startsWith('~$')||/[\\/]/.test(f.name)))throw Error('Select valid XLSX files only.');
+ if(new Set(inputs.map(f=>f.name.toLowerCase())).size!==inputs.length||inputs.some(f=>f.name.toLowerCase()==='report.xlsx'))throw Error('Input names must be unique and cannot be report.xlsx.');
+ status('Preparing local files…');
+ const files=await Promise.all([fields[0].files[0],fields[1].files[0],...inputs].map(async(f,i)=>({name:i===0?'mapping-eq.xlsx':i===1?'mapping-mp.xlsx':'input_files/'+f.name.replace(/\.xlsx$/i,'.xlsx'),bytes:await f.arrayBuffer()})));
+ if(!worker){
+ const source=`let py; onmessage=async ({data})=>{try{
+ if(!py){postMessage({status:'Loading Python runtime…'});importScripts('https://cdn.jsdelivr.net/pyodide/v0.27.7/full/pyodide.js');
+ py=await loadPyodide();postMessage({status:'Installing Excel processing libraries…'});await py.loadPackage(['pandas','micropip']);await py.runPythonAsync("import micropip\\nawait micropip.install('openpyxl==3.1.5')");}
+ postMessage({status:'Processing Excel files…'});
+ const root='/job';py.FS.mkdirTree(root+'/input_files');py.FS.mkdirTree(root+'/output');
+ for(const d of ['input_files','output'])for(const n of py.FS.readdir(root+'/'+d))if(n!=='.'&&n!=='..')py.FS.unlink(root+'/'+d+'/'+n);
+ for(const f of data.files)py.FS.writeFile(root+'/'+f.name,new Uint8Array(f.bytes));
+ py.globals.set('__file__',root+'/script.py');
+ await py.runPythonAsync(data.code);
+ await py.runPythonAsync("import zipfile, os\\nwith zipfile.ZipFile('/job/results.zip','w',zipfile.ZIP_DEFLATED) as z:\\n    for n in os.listdir('/job/output'):\\n        z.write('/job/output/'+n,n)");
+ const results=['results.zip','output/report.xlsx'].map(n=>({name:n.split('/').pop(),bytes:py.FS.readFile(root+'/'+n)}));
+ postMessage({results},results.map(r=>r.bytes.buffer));
+ }catch(e){py=null;postMessage({error:String(e)});}};`;
+ const blob=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));worker=new Worker(blob);URL.revokeObjectURL(blob);
+ worker.onmessage=({data})=>{if(data.status){status(data.status);return;}busy=false;refresh();if(data.error){status('Processing failed: '+data.error);worker.terminate();worker=null;return;} for(const r of data.results){const a=document.createElement('a');a.className='download';a.download=r.name;a.textContent=r.name==='results.zip'?'Download all results (.zip)':'Download report (.xlsx)';a.href=URL.createObjectURL(new Blob([r.bytes],{type:'application/octet-stream'}));urls.push(a.href);$('downloads').append(a);}status('Done. Download and review your results.');};
+ worker.onerror=e=>{status('Runtime failed to load. Check internet access or company browser policy. '+e.message);busy=false;refresh();worker.terminate();worker=null;};
+ }
+ worker.postMessage({files,code:$('python-source').textContent},files.map(f=>f.bytes));
+ }catch(e){status(String(e));busy=false;refresh();}
+});
+refresh();
+</script></html>
